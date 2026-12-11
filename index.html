@@ -406,6 +406,7 @@ tr.rise{animation:rise .45s ease-out}
           <h3>Desktop pop-ups</h3>
           <div class="row"><div><b>Status</b><div class="hint" id="npHint"></div></div><span class="status-pill ask" id="npStatus">…</span></div>
           <div class="row"><button class="btn primary sm" id="npEnable" type="button">Enable notifications</button><button class="btn sm" id="npTest" type="button">Send test notification</button></div>
+          <div class="row"><div><button class="btn sm" id="npAway" type="button">Test while I'm away (15 seconds)</button><div class="hint">Press it, then switch to another tab or minimize Chrome. A pop-up should appear in the corner within 15 seconds.</div></div></div>
           <div class="row"><label for="npSound"><b>Play a chime</b><div class="hint">A short sound with each new sign-in. Off by default.</div></label><span class="switch"><input type="checkbox" id="npSound"><span></span></span></div>
           <div class="row"><label for="npStay"><b>Keep pop-ups on screen</b><div class="hint">Stay until you dismiss them (instead of fading after a few seconds).</div></label><span class="switch"><input type="checkbox" id="npStay"><span></span></span></div>
           <details class="tips">
@@ -535,7 +536,7 @@ const S = {
   entries: [], byId: new Map(), total: 0, newestMs: 0, latest: null,
   seen: new Set(), alertCount: 0,
   f: { q: '', range: 'all', from: '', to: '', type: 'all', bld: 'all' },
-  coverFrom: 0, firstMs: 0, loadingOlder: false,
+  coverFrom: 0, firstMs: 0, loadingOlder: false, ticks: 0, ticksAtHide: 0, hiddenAt: 0, awayTest: null, awayMs: 15000,
   sort: 'new', view: 'table', page: 1, fresh: new Set(), day: 0,
   status: 'connecting', lastOk: 0, fails: 0, pollCount: 0,
   sound: false, stay: false, openId: null, list: [],
@@ -607,9 +608,11 @@ async function feed(params) {
   u.searchParams.set('key', S.cfg.key);
   Object.keys(params || {}).forEach(k => u.searchParams.set(k, params[k]));
   let r;
-  try { r = await fetch(u.toString(), { cache: 'no-store', redirect: 'follow', credentials: 'omit' }); }
+  const ac = typeof AbortController === 'function' ? new AbortController() : null, to = ac ? setTimeout(() => ac.abort(), 45000) : 0;
+  let text;
+  try { r = await fetch(u.toString(), { cache: 'no-store', redirect: 'follow', credentials: 'omit', signal: ac ? ac.signal : undefined }); text = await r.text(); }
   catch (e) { throw new FeedError('network'); }
-  const text = await r.text();
+  finally { clearTimeout(to); }
   let j;
   try { j = JSON.parse(text); } catch (e) { throw new FeedError('format'); }
   if (!j || !j.ok) throw new FeedError((j && j.error) || 'server', j && j.message);
@@ -767,11 +770,11 @@ function startTicker() {
   stopTicker(); keepAwake();
   const ms = S.pollMs;
   try {
-    const src = 'let t=null;onmessage=e=>{clearInterval(t);if(e.data>0)t=setInterval(()=>postMessage(1),e.data)}';
+    const src = 'let t=null;onmessage=e=>{if(e.data&&e.data.once){setTimeout(()=>postMessage(2),e.data.once);return}clearInterval(t);if(e.data>0)t=setInterval(()=>postMessage(1),e.data)}';
     S.worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
-    S.worker.onmessage = () => poll();
+    S.worker.onmessage = ev => { if (ev.data === 2) fireAwayTest(); else { S.ticks++; poll(); } };
     S.worker.postMessage(ms);
-  } catch (e) { S.timer = setInterval(() => poll(), ms); }
+  } catch (e) { S.timer = setInterval(() => { S.ticks++; poll(); }, ms); }
 }
 function stopTicker() {
   if (S.worker) { try { S.worker.terminate(); } catch (e) {} S.worker = null; }
@@ -834,6 +837,30 @@ function announce(fresh) {
   if (away) { S.alertCount += n; setTabTitle(); desktop(title, body, () => openEntry(newest.id)); }
   toast({ title, body: n === 1 ? body : body.split('\n').slice(0, 3).join(' • '), kind: 'new', onClick: () => openEntry(newest.id), ms: 12000 });
   chime();
+}
+function startAwayTest() {
+  if (perm() !== 'granted') { toast({ title: 'Turn on notifications first', body: 'Click "Enable notifications", then try the away test again.', kind: 'bad', ms: 7000 }); return; }
+  S.awayTest = { at: Date.now() + S.awayMs, firedAt: 0, wasAway: false };
+  closePops();
+  toast({ title: 'Away test started', body: 'In ' + Math.round(S.awayMs / 1000) + ' seconds a test pop-up will be sent. Switch to another tab or minimize Chrome NOW, wait for the pop-up, then come back.', kind: 'info', ms: 12000 });
+  if (S.worker) S.worker.postMessage({ once: S.awayMs }); else setTimeout(fireAwayTest, S.awayMs);
+}
+function fireAwayTest() {
+  const t = S.awayTest; if (!t || t.firedAt) return;
+  t.firedAt = Date.now(); t.wasAway = document.hidden || !document.hasFocus();
+  desktop('Test pop-up (away test)', 'If you can see this, alerts work while Chrome is in the background.', null);
+  if (!t.wasAway) { S.awayTest = null; toast({ title: 'The test went off while you were on this page', body: 'Switch to another tab or minimize Chrome right after pressing the button, then try again.', kind: 'info', ms: 9000 }); }
+}
+function awayReport() {
+  const t = S.awayTest, hiddenFor = S.hiddenAt ? Date.now() - S.hiddenAt : 0, ran = S.ticks - S.ticksAtHide, want = S.pollMs ? Math.floor(hiddenFor / S.pollMs) : 0;
+  S.hiddenAt = 0;
+  if (t) {
+    S.awayTest = null;
+    if (t.firedAt && t.wasAway) toast({ title: 'Away test: the page stayed awake', body: 'It sent the test pop-up at ' + fClock.format(new Date(t.firedAt)) + ' while you were away. If you did not see it in the corner of the screen, the block is in Windows or Chrome notification settings.', kind: 'ok', ms: 30000 });
+    else toast({ title: 'Away test: the page fell asleep', body: 'Chrome paused this page while you were away, so it could not send the pop-up until you came back.', kind: 'bad', ms: 30000 });
+    return;
+  }
+  if (hiddenFor > 90000 && want >= 4 && ran < want * 0.5) toast({ title: 'Chrome slowed this page while you were away', body: 'Only ' + ran + ' of about ' + want + ' checks ran, so new sign-ins can be late.', kind: 'bad', ms: 15000 });
 }
 async function enableNotifs() {
   if (!NOTIF_OK) return;
@@ -1333,7 +1360,8 @@ function bind() {
 
   // lifecycle
   const back = () => { clearAlerts(); if (S.ready) poll(); };
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) back(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { S.hiddenAt = Date.now(); S.ticksAtHide = S.ticks; return; } awayReport(); back(); });
+  $('#npAway').addEventListener('click', startAwayTest);
   window.addEventListener('focus', back);
   window.addEventListener('online', () => { if (S.ready) poll(); });
   window.addEventListener('offline', () => { if (S.ready) setStatus('offline'); });
@@ -1349,6 +1377,7 @@ function boot() {
   if (CONFIG.SCRIPT_URL) { $('#mpDiscT').textContent = 'Sign out on this computer'; $('#mpDiscH').textContent = 'Forgets the password here. You will need to type it again.'; $('#mpDisc').textContent = 'Sign out'; }
   const qs = new URLSearchParams(location.search);
   const iv = Number(qs.get('interval')); if (iv >= 500) S.pollMs = iv;   // testing only
+  const am = Number(qs.get('awayms')); if (am >= 300) S.awayMs = am;     // testing only
   setTabTitle();
   if (qs.has('demo')) { startDemo(); return; }
   const url = CONFIG.SCRIPT_URL || LS.get('fd:url') || '', key = LS.get('fd:key') || '';
